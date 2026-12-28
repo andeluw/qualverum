@@ -270,7 +270,7 @@ struct DocumentPipelineDebugView: View {
         _ page: ParsedPage
     ) -> some View {
         let pageChunks = chunks.filter {
-            $0.pageNumber == page.number
+            $0.sourcePageNumbers.contains(page.number)
         }
         let groups = groupedChunks(from: pageChunks)
         let parentCount = pageChunks.filter { $0.kind == .parent }.count
@@ -290,7 +290,7 @@ struct DocumentPipelineDebugView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if groups.isEmpty {
-                        Text("No chunks start on this page.")
+                        Text("No chunks contain text from this page.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
@@ -388,8 +388,8 @@ struct DocumentPipelineDebugView: View {
 
                 Text(
                     childCount == 1
-                        ? "1 child, Page \(parent.pageNumber)"
-                        : "\(childCount) children, Page \(parent.pageNumber)"
+                        ? "1 child, \(pagesDescription(for: parent))"
+                        : "\(childCount) children, \(pagesDescription(for: parent))"
                 )
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary.opacity(0.85))
@@ -403,6 +403,13 @@ struct DocumentPipelineDebugView: View {
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let origin = originDescription(for: parent) {
+                Text("Origin: \(origin)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .textSelection(.enabled)
             }
         }
     }
@@ -420,7 +427,7 @@ struct DocumentPipelineDebugView: View {
 
                 Spacer(minLength: 8)
 
-                Text("Page \(child.pageNumber)")
+                Text(pagesDescription(for: child))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary.opacity(0.85))
             }
@@ -433,6 +440,13 @@ struct DocumentPipelineDebugView: View {
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let origin = originDescription(for: child) {
+                Text("Origin: \(origin)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .textSelection(.enabled)
             }
 
             Text(displayBody(for: child))
@@ -699,6 +713,37 @@ struct DocumentPipelineDebugView: View {
         return chunk.text
     }
 
+    private func pagesDescription(
+        for chunk: DocumentChunk
+    ) -> String {
+        if chunk.sourcePageNumbers.count == 1,
+           let page = chunk.sourcePageNumbers.first
+        {
+            return "Page \(page)"
+        }
+
+        let formatted = chunk.sourcePageNumbers
+            .map(String.init)
+            .joined(separator: ", ")
+        return "Pages \(formatted)"
+    }
+
+    private func originDescription(
+        for chunk: DocumentChunk
+    ) -> String? {
+        guard let tableID = chunk.tableID else {
+            return nil
+        }
+
+        let label = "Table \(shortIdentifier(tableID).replacingOccurrences(of: "table-", with: ""))"
+
+        if let rowIndex = chunk.tableRowIndex {
+            return "\(label), row \(rowIndex + 1)"
+        }
+
+        return label
+    }
+
     private func shortIdentifier(
         _ id: String
     ) -> String {
@@ -752,6 +797,8 @@ struct DocumentPipelineDebugView: View {
             Document Pipeline Debug
             ========================================
 
+            Document ID: \(document?.id ?? "[Unknown]")
+            Title: \(document?.title ?? "[Unknown]")
             Page: \(page.number)
             """
         )
@@ -839,13 +886,13 @@ struct DocumentPipelineDebugView: View {
         output.append(
             """
             ========================================
-            Chunks Starting on Page
+            Chunks Containing Page
             ========================================
             """
         )
 
         let pageChunks = chunks.filter {
-            $0.pageNumber == page.number
+            $0.sourcePageNumbers.contains(page.number)
         }
 
         if pageChunks.isEmpty {
@@ -858,6 +905,19 @@ struct DocumentPipelineDebugView: View {
 
                 if let parentID = chunk.parentID {
                     lines.append("Parent: \(parentID)")
+                }
+
+                let pagesText = chunk.sourcePageNumbers
+                    .map(String.init)
+                    .joined(separator: ", ")
+                lines.append("Pages: \(pagesText)")
+
+                if let tableID = chunk.tableID {
+                    lines.append("Table: \(tableID)")
+                }
+
+                if let rowIndex = chunk.tableRowIndex {
+                    lines.append("Table Row: \(rowIndex + 1)")
                 }
 
                 if chunk.sectionPath.isEmpty {
