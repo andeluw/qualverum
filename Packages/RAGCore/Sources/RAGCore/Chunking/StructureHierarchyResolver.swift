@@ -49,7 +49,7 @@ public struct ResolvedBlock: Sendable {
     }
 }
 
-public enum ResolvedBlockKind: Sendable {
+public enum ResolvedBlockKind: Sendable, Equatable {
     case heading(level: Int)
     case paragraph
     case listItem
@@ -64,7 +64,7 @@ public struct StructureHierarchyResolver: Sendable {
         _ document: ParsedDocument
     ) -> ResolvedDocument {
         var resolved: [ResolvedBlock] = []
-        var sectionPath: [String] = []
+        var hierarchy: [Heading] = []
 
         for page in document.pages {
             let blocks = normalizedBlocks(
@@ -87,7 +87,7 @@ public struct StructureHierarchyResolver: Sendable {
                     resolved.append(
                         ResolvedBlock(
                             pageNumber: block.pageNumber,
-                            sectionPath: sectionPath,
+                            sectionPath: hierarchy.map(\.text),
                             kind: .listItem,
                             content: listItem,
                             bounds: block.bounds
@@ -97,37 +97,29 @@ public struct StructureHierarchyResolver: Sendable {
                     continue
                 }
 
-                if let heading = detectHeading(
-                    text,
-                    currentDepth: sectionPath.count
-                ) {
-                    sectionPath = updatedPath(
-                        sectionPath,
-                        heading: heading
-                    )
+                let kind = resolvedKind(for: block.content)
+                if kind != .table,
+                    let heading = detectHeading(text, currentPath: hierarchy)
+                {
+                    hierarchy = updatedPath(hierarchy, heading: heading)
 
                     resolved.append(
                         ResolvedBlock(
                             pageNumber: block.pageNumber,
-                            sectionPath: sectionPath,
-                            kind: .heading(
-                                level: heading.level
-                            ),
+                            sectionPath: hierarchy.map(\.text),
+                            kind: .heading(level: heading.level),
                             content: block.content,
                             bounds: block.bounds
                         )
                     )
-
                     continue
                 }
 
                 resolved.append(
                     ResolvedBlock(
                         pageNumber: block.pageNumber,
-                        sectionPath: sectionPath,
-                        kind: resolvedKind(
-                            for: block.content
-                        ),
+                        sectionPath: hierarchy.map(\.text),
+                        kind: kind,
                         content: block.content,
                         bounds: block.bounds
                     )
@@ -324,7 +316,7 @@ public struct StructureHierarchyResolver: Sendable {
 
     private func detectHeading(
         _ text: String,
-        currentDepth: Int
+        currentPath: [Heading]
     ) -> Heading? {
         guard text.count <= 180 else {
             return nil
@@ -333,36 +325,39 @@ public struct StructureHierarchyResolver: Sendable {
         if isAnnexHeading(text) {
             return Heading(
                 text: text,
-                level: 1
+                type: .annex,
+                level: 0
             )
         }
 
         if isCriterionHeading(text) {
+            let parentLevel =
+                currentPath
+                .last(where: { $0.type != .criterion })?
+                .level ?? 0
+
             return Heading(
                 text: text,
-                level: max(
-                    currentDepth + 1,
-                    1
-                )
+                type: .criterion,
+                level: parentLevel + 1
             )
         }
 
         if let level = numberedHeadingLevel(text),
-           isLikelyNumberedHeading(text)
+            isLikelyNumberedHeading(text)
         {
             return Heading(
                 text: text,
+                type: .numbered,
                 level: level
             )
         }
 
-        if isUppercaseHeading(text) {
+        if isStandaloneUppercaseHeading(text: text) {
             return Heading(
                 text: text,
-                level: max(
-                    currentDepth,
-                    1
-                )
+                type: .uppercase,
+                level: 1
             )
         }
 
@@ -400,20 +395,22 @@ public struct StructureHierarchyResolver: Sendable {
             of: #"^\d+[ivxlcdm]+[.)]?$"#,
             options: [
                 .regularExpression,
-                .caseInsensitive
+                .caseInsensitive,
             ]
         ) != nil {
             return 2
         }
 
-        let cleaned = token
+        let cleaned =
+            token
             .trimmingCharacters(
                 in: CharacterSet(
                     charactersIn: ".:)"
                 )
             )
 
-        let parts = cleaned
+        let parts =
+            cleaned
             .split(separator: ".")
             .map(String.init)
 
@@ -437,8 +434,8 @@ public struct StructureHierarchyResolver: Sendable {
         }
 
         if parts.count == 1,
-           isRoman(parts[0]),
-           !token.contains(".")
+            isRoman(parts[0]),
+            !token.contains(".")
         {
             guard let firstSpace else {
                 return nil
@@ -453,7 +450,7 @@ public struct StructureHierarchyResolver: Sendable {
             )
 
             guard
-                isUppercaseHeading(
+                isUppercaseText(
                     remainder
                 )
             else {
@@ -472,7 +469,7 @@ public struct StructureHierarchyResolver: Sendable {
                 where: \.isWhitespace
             )
         else {
-            return true
+            return false
         }
 
         let remainder = String(
@@ -486,25 +483,25 @@ public struct StructureHierarchyResolver: Sendable {
             in: .whitespacesAndNewlines
         )
 
-        guard !remainder.isEmpty else {
-            return true
+        guard !remainder.isEmpty,
+            remainder.rangeOfCharacter(from: .letters) != nil
+        else {
+            return false
         }
 
-        if isUppercaseHeading(
+        let looksLikeSentence =
+            remainder.hasSuffix(".") || remainder.hasSuffix(";")
+
+        let wordCount =
             remainder
-        ) {
-            return true
-        }
-
-        let wordCount = remainder
             .split(
                 whereSeparator: \.isWhitespace
             )
             .count
 
-        let looksLikeSentence =
-            remainder.hasSuffix(".")
-            || remainder.hasSuffix(";")
+        if isUppercaseText(remainder) {
+            return wordCount <= 12 && !looksLikeSentence
+        }
 
         return wordCount <= 10
             && !looksLikeSentence
@@ -532,28 +529,99 @@ public struct StructureHierarchyResolver: Sendable {
     private func isCriterionHeading(
         _ text: String
     ) -> Bool {
-        text.range(
-            of: #"^Criterion\s+[A-Za-z0-9]+"#,
-            options: [
-                .regularExpression,
-                .caseInsensitive
-            ]
-        ) != nil
+        guard text.count <= 120 else {
+            return false
+        }
+
+        guard
+            let prefix = text.range(
+                of: #"^Criterion\s+[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)?"#,
+                options: [
+                    .regularExpression,
+                    .caseInsensitive,
+                ]
+            )
+        else {
+            return false
+        }
+
+        if prefix.upperBound == text.endIndex {
+            return true
+        }
+
+        let boundary = text[prefix.upperBound]
+        let separators: Set<Character> = [":", "-", "–", "—"]
+
+        guard boundary.isWhitespace || separators.contains(boundary) else {
+            return false
+        }
+
+        var tail = text[prefix.upperBound...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasSeparator: Bool
+        if let first = tail.first, separators.contains(first) {
+            hasSeparator = true
+            tail = String(tail.dropFirst())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            hasSeparator = false
+        }
+
+        guard !tail.isEmpty else {
+            return true
+        }
+
+        let looksLikeSentence = tail.hasSuffix(".") || tail.hasSuffix(";")
+
+        let wordCount =
+            tail
+            .split(whereSeparator: \.isWhitespace)
+            .count
+
+        guard wordCount <= 10, !looksLikeSentence else {
+            return false
+        }
+
+        if hasSeparator {
+            return true
+        }
+
+        // Without an explicit separator (: or —), require a capitalized
+        // heading title so prose like "Criterion F1 requires proof" stays text.
+        return tail.first?.isUppercase == true
     }
 
     private func isAnnexHeading(
         _ text: String
     ) -> Bool {
-        text.range(
-            of: #"^(Annex|Appendix)\s+[A-Za-z0-9IVXLCDM]+"#,
-            options: [
-                .regularExpression,
-                .caseInsensitive
-            ]
-        ) != nil
+        guard text.count <= 120 else {
+            return false
+        }
+
+        guard
+            text.range(
+                of: #"^(Annex|Appendix)\s+[A-Za-z0-9IVXLCDM]+(?:\b|$)"#,
+                options: [
+                    .regularExpression,
+                    .caseInsensitive,
+                ]
+            ) != nil
+        else {
+            return false
+        }
+
+        let looksLikeSentence = text.hasSuffix(".") || text.hasSuffix(";")
+
+        let wordCount =
+            text
+            .split(whereSeparator: \.isWhitespace)
+            .count
+
+        return wordCount <= 12 && !looksLikeSentence
     }
 
-    private func isUppercaseHeading(
+    private func isUppercaseText(
         _ text: String
     ) -> Bool {
         guard text.count <= 120 else {
@@ -570,6 +638,35 @@ public struct StructureHierarchyResolver: Sendable {
 
         return text
             == text.uppercased()
+    }
+
+    private func isStandaloneUppercaseHeading(
+        text: String
+    ) -> Bool {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+
+        guard
+            trimmed.count >= 4,
+            trimmed.count <= 100,
+            isUppercaseText(trimmed)
+        else {
+            return false
+        }
+
+        if trimmed.hasSuffix(".")
+            || trimmed.hasSuffix(";")
+            || trimmed.hasSuffix(":")
+        {
+            return false
+        }
+
+        let words = trimmed.split(whereSeparator: \.isWhitespace)
+
+        // Require at least two words so single-word uppercase labels
+        // (NOTE, CONFIDENTIAL, EUR, TOTAL) never replace active headings.
+        return words.count >= 2 && words.count <= 10
     }
 
     private func isNumber(
@@ -592,7 +689,8 @@ public struct StructureHierarchyResolver: Sendable {
             charactersIn: "IVXLCDM"
         )
 
-        return value
+        return
+            value
             .uppercased()
             .unicodeScalars
             .allSatisfy {
@@ -601,26 +699,18 @@ public struct StructureHierarchyResolver: Sendable {
     }
 
     private func updatedPath(
-        _ path: [String],
+        _ path: [Heading],
         heading: Heading
-    ) -> [String] {
-        let parentCount = min(
-            max(
-                heading.level - 1,
-                0
-            ),
-            path.count
-        )
+    ) -> [Heading] {
+        var updated = path
 
-        var updated = Array(
-            path.prefix(
-                parentCount
-            )
-        )
+        while let last = updated.last,
+            last.level >= heading.level
+        {
+            updated.removeLast()
+        }
 
-        updated.append(
-            heading.text
-        )
+        updated.append(heading)
 
         return updated
     }
@@ -635,8 +725,8 @@ public struct StructureHierarchyResolver: Sendable {
             return content
 
         case .title(let text),
-             .paragraph(let text),
-             .text(let text):
+            .paragraph(let text),
+            .text(let text):
             guard
                 let item = parseListItem(
                     text
@@ -726,8 +816,16 @@ public struct StructureHierarchyResolver: Sendable {
     }
 }
 
+private enum HeadingType {
+    case annex
+    case numbered
+    case criterion
+    case uppercase
+}
+
 private struct Heading {
     let text: String
+    let type: HeadingType
     let level: Int
 }
 
