@@ -8,6 +8,18 @@
 import Foundation
 import NaturalLanguage
 
+struct SourceTextBlock: Sendable, Equatable {
+    let text: String
+    let pageNumber: Int
+    let sectionPath: [String]
+}
+
+struct SplitChunk: Sendable, Equatable {
+    let text: String
+    let sourcePageNumbers: [Int]
+    let sectionPath: [String]
+}
+
 struct ChunkSplitter: Sendable {
     let maxWords: Int
 
@@ -15,59 +27,91 @@ struct ChunkSplitter: Sendable {
         self.maxWords = maxWords
     }
 
-    func split(_ text: String) -> [String] {
-        let paragraphs =
-            text
-            .components(separatedBy: "\n\n")
-            .map {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            .filter {
-                !$0.isEmpty
-            }
+    func split(_ blocks: [SourceTextBlock]) -> [SplitChunk] {
+        var chunks: [SplitChunk] = []
 
-        var chunks: [String] = []
-        var current: [String] = []
+        var currentParagraphs: [String] = []
+        var currentPages: Set<Int> = []
+        var currentSectionPath: [String] = []
         var currentWordCount = 0
 
-        for paragraph in paragraphs {
-            let paragraphWordCount = wordCount(paragraph)
+        func flushCurrent() {
+            guard !currentParagraphs.isEmpty else {
+                return
+            }
 
-            if paragraphWordCount > maxWords {
-                if !current.isEmpty {
-                    chunks.append(
-                        current.joined(separator: "\n\n")
-                    )
+            chunks.append(
+                SplitChunk(
+                    text: currentParagraphs.joined(separator: "\n\n"),
+                    sourcePageNumbers: DocumentChunk.normalizedPageNumbers(
+                        Array(currentPages)
+                    ),
+                    sectionPath: currentSectionPath
+                )
+            )
 
-                    current = []
-                    currentWordCount = 0
+            currentParagraphs = []
+            currentPages = []
+            currentSectionPath = []
+            currentWordCount = 0
+        }
+
+        for block in blocks {
+            let paragraphs = block.text
+                .components(separatedBy: "\n\n")
+                .map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                .filter {
+                    !$0.isEmpty
                 }
 
-                chunks.append(
-                    contentsOf: splitOversized(paragraph)
-                )
+            for paragraph in paragraphs {
+                if !currentParagraphs.isEmpty,
+                    block.sectionPath != currentSectionPath
+                {
+                    flushCurrent()
+                }
 
-                continue
+                let paragraphWordCount = wordCount(paragraph)
+
+                if paragraphWordCount > maxWords {
+                    flushCurrent()
+
+                    let pages = DocumentChunk.normalizedPageNumbers([
+                        block.pageNumber
+                    ])
+
+                    for piece in splitOversized(paragraph) {
+                        chunks.append(
+                            SplitChunk(
+                                text: piece,
+                                sourcePageNumbers: pages,
+                                sectionPath: block.sectionPath
+                            )
+                        )
+                    }
+
+                    continue
+                }
+
+                if !currentParagraphs.isEmpty,
+                    currentWordCount + paragraphWordCount > maxWords
+                {
+                    flushCurrent()
+                }
+
+                if currentParagraphs.isEmpty {
+                    currentSectionPath = block.sectionPath
+                }
+
+                currentParagraphs.append(paragraph)
+                currentPages.insert(block.pageNumber)
+                currentWordCount += paragraphWordCount
             }
-
-            if currentWordCount + paragraphWordCount > maxWords {
-                chunks.append(
-                    current.joined(separator: "\n\n")
-                )
-
-                current = []
-                currentWordCount = 0
-            }
-
-            current.append(paragraph)
-            currentWordCount += paragraphWordCount
         }
 
-        if !current.isEmpty {
-            chunks.append(
-                current.joined(separator: "\n\n")
-            )
-        }
+        flushCurrent()
 
         return chunks
     }
