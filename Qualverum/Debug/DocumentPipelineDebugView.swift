@@ -22,17 +22,15 @@ struct DocumentPipelineDebugView: View {
     @State private var renderedImage: CGImage?
 
     @State private var selectedPageNumber: Int?
+    @State private var showIntermediateStages = false
 
     @State private var isImporting = false
     @State private var isParsing = false
     @State private var errorMessage: String?
 
-    private let renderScale: CGFloat = 1.0
+    private let parseRenderScale: CGFloat = 1.0
+    private let previewRenderScale: CGFloat = 2.0
     private let maxWords = 180
-
-    private var renderer: PDFPageRenderer {
-        PDFPageRenderer(scale: renderScale)
-    }
 
     private var selectedPage: ParsedPage? {
         guard let document else {
@@ -48,88 +46,114 @@ struct DocumentPipelineDebugView: View {
         }
     }
 
-    var body: some View {
-        NavigationSplitView {
-            sidebar
-                .navigationSplitViewColumnWidth(
-                    min: 170,
-                    ideal: 190
-                )
-        } detail: {
-            detail
+    private var currentPageIndex: Int? {
+        guard
+            let document,
+            let page = selectedPage
+        else {
+            return nil
         }
-        .navigationTitle(
-            document?.title ?? "Document Pipeline"
-        )
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    isImporting = true
-                } label: {
-                    Label(
-                        "Choose PDF",
-                        systemImage: "doc.badge.plus"
-                    )
-                }
-            }
 
-            if let page = selectedPage {
-                ToolbarItem {
-                    Button {
-                        copyDebugOutput(for: page)
-                    } label: {
-                        Label(
-                            "Copy Debug",
-                            systemImage: "doc.on.clipboard"
-                        )
-                    }
-                }
-            }
-        }
-        .fileImporter(
-            isPresented: $isImporting,
-            allowedContentTypes: [.pdf],
-            allowsMultipleSelection: false
-        ) { result in
-            handleImport(result)
-        }
-        .onChange(of: selectedPageNumber) {
-            updateRenderedPage()
+        return document.pages.firstIndex {
+            $0.number == page.number
         }
     }
 
-    // MARK: - Sidebar
+    private var canGoPreviousPage: Bool {
+        guard let currentPageIndex else {
+            return false
+        }
 
-    @ViewBuilder
-    private var sidebar: some View {
-        if let document {
-            List(selection: $selectedPageNumber) {
-                Section("\(document.pages.count) Pages") {
-                    ForEach(
-                        document.pages,
-                        id: \.number
-                    ) { page in
-                        HStack {
-                            Text("Page \(page.number)")
+        return currentPageIndex > 0
+    }
 
-                            Spacer()
+    private var canGoNextPage: Bool {
+        guard
+            let document,
+            let currentPageIndex
+        else {
+            return false
+        }
 
-                            Text("\(page.blocks.count)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
+        return currentPageIndex < document.pages.count - 1
+    }
+
+    var body: some View {
+        detail
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .navigationTitle(
+                document?.title ?? "Document Pipeline"
+            )
+            .toolbar {
+                if let document, let page = selectedPage {
+                    ToolbarItemGroup(placement: .navigation) {
+                        Button {
+                            stepPage(by: -1)
+                        } label: {
+                            Label("Previous Page", systemImage: "chevron.left")
                         }
-                        .tag(page.number)
+                        .disabled(!canGoPreviousPage)
+
+                        Picker(
+                            "Page",
+                            selection: Binding(
+                                get: { page.number },
+                                set: { selectedPageNumber = $0 }
+                            )
+                        ) {
+                            ForEach(document.pages, id: \.number) { item in
+                                Text("Page \(item.number) of \(document.pages.count)")
+                                    .tag(item.number)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .fixedSize()
+
+                        Button {
+                            stepPage(by: 1)
+                        } label: {
+                            Label("Next Page", systemImage: "chevron.right")
+                        }
+                        .disabled(!canGoNextPage)
+                    }
+                }
+
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        isImporting = true
+                    } label: {
+                        Label(
+                            "Choose PDF",
+                            systemImage: "doc.badge.plus"
+                        )
+                    }
+                }
+
+                if let page = selectedPage {
+                    ToolbarItem {
+                        Button {
+                            copyDebugOutput(for: page)
+                        } label: {
+                            Label(
+                                "Copy Debug",
+                                systemImage: "doc.on.clipboard"
+                            )
+                        }
                     }
                 }
             }
-        } else {
-            List {}
-                .overlay {
-                    Text("No document loaded")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-        }
+            .fileImporter(
+                isPresented: $isImporting,
+                allowedContentTypes: [.pdf],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImport(result)
+            }
+            .onChange(of: selectedPageNumber) {
+                updateRenderedPage()
+            }
     }
 
     // MARK: - Detail
@@ -153,15 +177,6 @@ struct DocumentPipelineDebugView: View {
         } else if let page = selectedPage {
             pageInspector(page)
 
-        } else if document != nil {
-            ContentUnavailableView(
-                "Select a Page",
-                systemImage: "sidebar.left",
-                description: Text(
-                    "Pick a page to inspect its pipeline."
-                )
-            )
-
         } else {
             ContentUnavailableView(
                 "No PDF Selected",
@@ -173,145 +188,351 @@ struct DocumentPipelineDebugView: View {
         }
     }
 
-    // MARK: - Inspector
+    // MARK: - Side-by-Side Inspector
 
     private func pageInspector(
         _ page: ParsedPage
     ) -> some View {
-        ScrollView {
-            LazyVStack(
-                alignment: .leading,
-                spacing: 32
-            ) {
-                renderedPageSection
-                rawTextSection(page)
-                visionBlocksSection(page)
-                resolvedHierarchySection(page)
-                chunksSection(page)
-            }
-            .padding()
-            .frame(
-                maxWidth: .infinity,
-                alignment: .leading
+        GeometryReader { geometry in
+            let leftWidth = max(
+                400,
+                min(geometry.size.width * 0.44, 560)
             )
+
+            HStack(spacing: 0) {
+                originalPDFPane(page)
+                    .frame(width: leftWidth)
+                    .frame(maxHeight: .infinity)
+
+                Divider()
+
+                extractedChunksPane(page)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
-    // MARK: - Rendered Page
+    // MARK: - Left: Original PDF
 
-    private var renderedPageSection: some View {
-        VStack(
-            alignment: .leading,
-            spacing: 12
-        ) {
-            sectionHeader(
-                icon: "photo",
-                title: "Rendered Page",
-                detail:
-                    "Vision input • \(String(format: "%.1f", Double(renderScale)))×"
+    private func originalPDFPane(
+        _ page: ParsedPage
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            paneHeader(
+                title: "Original PDF",
+                trailing: "Page \(page.number)"
             )
 
-            if let renderedImage {
-                Image(
-                    decorative: renderedImage,
-                    scale: 1,
-                    orientation: .up
+            Divider()
+
+            Group {
+                if let renderedImage {
+                    Image(
+                        decorative: renderedImage,
+                        scale: previewRenderScale,
+                        orientation: .up
+                    )
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .background(.white)
+                    .clipShape(
+                        RoundedRectangle(cornerRadius: 4)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(
+                                Color(nsColor: .separatorColor),
+                                lineWidth: 0.5
+                            )
+                    )
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: .center
+                    )
+                    .padding(16)
+                } else {
+                    ContentUnavailableView(
+                        "Unable to Render Page",
+                        systemImage: "doc.questionmark"
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(Color(nsColor: .underPageBackgroundColor).opacity(0.45))
+        }
+    }
+
+    // MARK: - Right: Extracted Chunks
+
+    private func extractedChunksPane(
+        _ page: ParsedPage
+    ) -> some View {
+        let pageChunks = chunks.filter {
+            $0.sourcePageNumbers.contains(page.number)
+        }
+        let groups = groupedChunks(from: pageChunks)
+        let parentCount = pageChunks.filter { $0.kind == .parent }.count
+        let childCount = pageChunks.filter { $0.kind == .child }.count
+
+        return VStack(alignment: .leading, spacing: 0) {
+            paneHeader(
+                title: "Extracted chunks",
+                trailing: chunkSummary(
+                    parentCount: parentCount,
+                    childCount: childCount
                 )
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 750)
-                .background(.white)
-                .clipShape(
-                    RoundedRectangle(cornerRadius: 8)
+            )
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if groups.isEmpty {
+                        Text("No chunks contain text from this page.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(
+                                Array(groups.enumerated()),
+                                id: \.element.id
+                            ) { index, group in
+                                if index > 0 {
+                                    Divider()
+                                        .padding(.vertical, 12)
+                                }
+
+                                chunkGroupView(group)
+                            }
+                        }
+                    }
+
+                    Divider()
+                        .padding(.top, 2)
+
+                    intermediateStagesSection(page)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func chunkGroupView(
+        _ group: ChunkGroup
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let parent = group.parent {
+                parentHeader(
+                    parent,
+                    childCount: group.children.count
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(
-                            Color(.separatorColor),
-                            lineWidth: 0.5
-                        )
-                )
-                .shadow(
-                    color: .black.opacity(0.12),
-                    radius: 8,
-                    y: 2
-                )
+
+                if group.children.isEmpty {
+                    Text(displayBody(for: parent))
+                        .font(.system(size: 12.5))
+                        .lineSpacing(2)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(
+                            Array(group.children.enumerated()),
+                            id: \.element.id
+                        ) { childIndex, child in
+                            childRow(
+                                child,
+                                childNumber: childIndex + 1,
+                                showSectionPath: child.sectionPath != parent.sectionPath
+                            )
+                        }
+                    }
+                    .padding(.leading, 12)
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.16))
+                            .frame(width: 1.5)
+                    }
+                }
+            } else {
+                ForEach(
+                    Array(group.children.enumerated()),
+                    id: \.element.id
+                ) { childIndex, child in
+                    childRow(
+                        child,
+                        childNumber: childIndex + 1,
+                        showSectionPath: true
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func parentHeader(
+        _ parent: DocumentChunk,
+        childCount: Int
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("Parent \(shortIdentifier(parent.id))")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 8)
 
                 Text(
-                    "\(renderedImage.width) × \(renderedImage.height) px"
+                    childCount == 1
+                        ? "1 child, \(pagesDescription(for: parent))"
+                        : "\(childCount) children, \(pagesDescription(for: parent))"
                 )
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary.opacity(0.85))
+            }
 
-            } else {
-                ContentUnavailableView(
-                    "Unable to Render Page",
-                    systemImage: "doc.questionmark"
+            if !parent.sectionPath.isEmpty {
+                Text(
+                    parent.sectionPath.joined(separator: " › ")
                 )
-                .frame(minHeight: 200)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let origin = originDescription(for: parent) {
+                Text("Origin: \(origin)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .textSelection(.enabled)
             }
         }
     }
 
-    // MARK: - PDFKit
+    private func childRow(
+        _ child: DocumentChunk,
+        childNumber: Int,
+        showSectionPath: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("Child \(shortIdentifier(child.id))")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary.opacity(0.85))
+
+                Spacer(minLength: 8)
+
+                Text(pagesDescription(for: child))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary.opacity(0.85))
+            }
+
+            if showSectionPath, !child.sectionPath.isEmpty {
+                Text(
+                    child.sectionPath.joined(separator: " › ")
+                )
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let origin = originDescription(for: child) {
+                Text("Origin: \(origin)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .textSelection(.enabled)
+            }
+
+            Text(displayBody(for: child))
+                .font(.system(size: 12.5))
+                .lineSpacing(2)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Intermediate Stages (Disclosure)
+
+    private func intermediateStagesSection(
+        _ page: ParsedPage
+    ) -> some View {
+        DisclosureGroup(
+            isExpanded: $showIntermediateStages
+        ) {
+            VStack(alignment: .leading, spacing: 24) {
+                rawTextSection(page)
+                Divider()
+                visionBlocksSection(page)
+                Divider()
+                resolvedHierarchySection(page)
+            }
+            .padding(.top, 14)
+        } label: {
+            Text("Intermediate extraction stages")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+    }
 
     private func rawTextSection(
         _ page: ParsedPage
     ) -> some View {
-        VStack(
-            alignment: .leading,
-            spacing: 12
-        ) {
-            sectionHeader(
-                icon: "doc.plaintext",
-                title: "PDFKit Raw Text",
+        VStack(alignment: .leading, spacing: 8) {
+            stageHeader(
+                title: "PDFKit raw text",
                 detail: "\(page.rawText.count) characters"
             )
 
-            debugCard {
-                Text(
-                    page.rawText.isEmpty
-                        ? "No native text detected."
-                        : page.rawText
-                )
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(
-                    page.rawText.isEmpty
-                        ? Color.secondary
-                        : Color.primary
-                )
-                .textSelection(.enabled)
-            }
+            Text(
+                page.rawText.isEmpty
+                    ? "No native text detected."
+                    : page.rawText
+            )
+            .font(.system(.callout, design: .monospaced))
+            .foregroundStyle(
+                page.rawText.isEmpty
+                    ? Color.secondary
+                    : Color.primary
+            )
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
-
-    // MARK: - Vision
 
     private func visionBlocksSection(
         _ page: ParsedPage
     ) -> some View {
-        VStack(
-            alignment: .leading,
-            spacing: 12
-        ) {
-            sectionHeader(
-                icon: "eye",
-                title: "Vision Blocks",
+        VStack(alignment: .leading, spacing: 10) {
+            stageHeader(
+                title: "Vision blocks",
                 detail: "\(page.blocks.count) blocks"
             )
 
             if page.blocks.isEmpty {
                 Text("No Vision blocks detected.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(
-                    Array(page.blocks.enumerated()),
-                    id: \.offset
-                ) { index, block in
-                    visionBlockView(
-                        block,
-                        index: index
-                    )
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(
+                        Array(page.blocks.enumerated()),
+                        id: \.offset
+                    ) { index, block in
+                        if index > 0 {
+                            Divider()
+                                .padding(.vertical, 8)
+                        }
+
+                        visionBlockView(block, index: index)
+                    }
                 }
             }
         }
@@ -321,57 +542,60 @@ struct DocumentPipelineDebugView: View {
         _ block: DocumentBlock,
         index: Int
     ) -> some View {
-        debugCard {
-            HStack(alignment: .firstTextBaseline) {
-                Text("#\(index + 1)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("\(index + 1)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.tertiary)
 
-                badge(blockType(block.content))
+                Text(blockType(block.content))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
 
                 Spacer()
 
                 if let bounds = block.bounds {
                     Text(boundsDescription(bounds))
                         .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.tertiary)
                 }
             }
 
             Text(block.text)
+                .font(.callout)
                 .textSelection(.enabled)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
-
-    // MARK: - Resolved Hierarchy
 
     private func resolvedHierarchySection(
         _ page: ParsedPage
     ) -> some View {
         let blocks = resolvedBlocks(for: page)
 
-        return VStack(
-            alignment: .leading,
-            spacing: 12
-        ) {
-            sectionHeader(
-                icon: "list.bullet.indent",
-                title: "Resolved Hierarchy",
+        return VStack(alignment: .leading, spacing: 10) {
+            stageHeader(
+                title: "Resolved hierarchy",
                 detail: "\(blocks.count) blocks"
             )
 
             if blocks.isEmpty {
                 Text("No resolved blocks.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(
-                    Array(blocks.enumerated()),
-                    id: \.offset
-                ) { index, block in
-                    resolvedBlockView(
-                        block,
-                        index: index
-                    )
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(
+                        Array(blocks.enumerated()),
+                        id: \.offset
+                    ) { index, block in
+                        if index > 0 {
+                            Divider()
+                                .padding(.vertical, 8)
+                        }
+
+                        resolvedBlockView(block, index: index)
+                    }
                 }
             }
         }
@@ -381,29 +605,26 @@ struct DocumentPipelineDebugView: View {
         _ block: ResolvedBlock,
         index: Int
     ) -> some View {
-        debugCard(
-            indent: hierarchyIndent(for: block)
-        ) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("#\(index + 1)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("\(index + 1)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.tertiary)
 
-                badge(resolvedKind(block.kind))
+                Text(resolvedKind(block.kind))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
 
                 Spacer()
 
                 Text(blockType(block.content))
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
             }
 
             if !block.sectionPath.isEmpty {
-                Label(
-                    block.sectionPath.joined(
-                        separator: " › "
-                    ),
-                    systemImage: "arrow.turn.down.right"
+                Text(
+                    block.sectionPath.joined(separator: " › ")
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -411,8 +632,11 @@ struct DocumentPipelineDebugView: View {
             }
 
             Text(block.text)
+                .font(.callout)
                 .textSelection(.enabled)
         }
+        .padding(.leading, hierarchyIndent(for: block))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func resolvedBlocks(
@@ -423,94 +647,127 @@ struct DocumentPipelineDebugView: View {
         } ?? []
     }
 
-    // MARK: - Chunks
+    // MARK: - Chunk Grouping & Formatting
 
-    private func chunksSection(
-        _ page: ParsedPage
-    ) -> some View {
-        let pageChunks = chunks.filter {
-            $0.pageNumber == page.number
-        }
+    private struct ChunkGroup: Identifiable {
+        let id: String
+        let parent: DocumentChunk?
+        let children: [DocumentChunk]
+    }
 
-        return VStack(
-            alignment: .leading,
-            spacing: 12
-        ) {
-            sectionHeader(
-                icon: "square.stack.3d.up",
-                title: "Chunks Starting on Page",
-                detail:
-                    "\(pageChunks.count) chunks • max \(maxWords) words"
-            )
+    private func groupedChunks(
+        from pageChunks: [DocumentChunk]
+    ) -> [ChunkGroup] {
+        var groups: [ChunkGroup] = []
+        var parentIndexByID: [String: Int] = [:]
 
-            if pageChunks.isEmpty {
-                Text("No chunks start on this page.")
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(
-                    Array(pageChunks.enumerated()),
-                    id: \.offset
-                ) { index, chunk in
-                    chunkView(
-                        chunk,
-                        index: index
+        for chunk in pageChunks {
+            switch chunk.kind {
+            case .parent:
+                parentIndexByID[chunk.id] = groups.count
+                groups.append(
+                    ChunkGroup(
+                        id: chunk.id,
+                        parent: chunk,
+                        children: []
+                    )
+                )
+
+            case .child:
+                if let parentID = chunk.parentID,
+                   let idx = parentIndexByID[parentID]
+                {
+                    let existing = groups[idx]
+                    groups[idx] = ChunkGroup(
+                        id: existing.id,
+                        parent: existing.parent,
+                        children: existing.children + [chunk]
+                    )
+                } else {
+                    groups.append(
+                        ChunkGroup(
+                            id: chunk.id,
+                            parent: nil,
+                            children: [chunk]
+                        )
                     )
                 }
             }
         }
+
+        return groups
     }
 
-    private func chunkView(
-        _ chunk: DocumentChunk,
-        index: Int
-    ) -> some View {
-        debugCard(
-            indent: chunkIndent(chunk.kind)
-        ) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("#\(index + 1)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-
-                badge(chunkKind(chunk.kind))
-
-                Spacer()
-
-                Text(chunk.id)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            if !chunk.sectionPath.isEmpty {
-                Label(
-                    chunk.sectionPath.joined(
-                        separator: " › "
-                    ),
-                    systemImage: "arrow.turn.down.right"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            }
-
-            if let parentID = chunk.parentID {
-                Label(
-                    parentID,
-                    systemImage: "arrow.up.forward"
-                )
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            }
-
-            Text(chunk.text)
-                .textSelection(.enabled)
+    private func displayBody(
+        for chunk: DocumentChunk
+    ) -> String {
+        guard !chunk.sectionPath.isEmpty else {
+            return chunk.text
         }
+
+        let prefix = chunk.sectionPath.joined(separator: " > ") + "\n\n"
+        if chunk.text.hasPrefix(prefix) {
+            return String(chunk.text.dropFirst(prefix.count))
+        }
+
+        return chunk.text
+    }
+
+    private func pagesDescription(
+        for chunk: DocumentChunk
+    ) -> String {
+        if chunk.sourcePageNumbers.count == 1,
+           let page = chunk.sourcePageNumbers.first
+        {
+            return "Page \(page)"
+        }
+
+        let formatted = chunk.sourcePageNumbers
+            .map(String.init)
+            .joined(separator: ", ")
+        return "Pages \(formatted)"
+    }
+
+    private func originDescription(
+        for chunk: DocumentChunk
+    ) -> String? {
+        guard let tableID = chunk.tableID else {
+            return nil
+        }
+
+        let label = "Table \(shortIdentifier(tableID).replacingOccurrences(of: "table-", with: ""))"
+
+        if let rowIndex = chunk.tableRowIndex {
+            return "\(label), row \(rowIndex + 1)"
+        }
+
+        return label
+    }
+
+    private func shortIdentifier(
+        _ id: String
+    ) -> String {
+        if let hashIndex = id.lastIndex(of: "#") {
+            let suffix = id[id.index(after: hashIndex)...]
+            if suffix.hasPrefix("parent-") {
+                return String(suffix.dropFirst("parent-".count))
+            }
+            if suffix.hasPrefix("child-") {
+                return String(suffix.dropFirst("child-".count))
+            }
+            return String(suffix)
+        }
+
+        return id
+    }
+
+    private func chunkSummary(
+        parentCount: Int,
+        childCount: Int
+    ) -> String {
+        let parentLabel = parentCount == 1 ? "1 parent" : "\(parentCount) parents"
+        let childLabel = childCount == 1 ? "1 child" : "\(childCount) children"
+        return "\(parentLabel), \(childLabel)"
     }
 
     // MARK: - Debug Output
@@ -537,54 +794,42 @@ struct DocumentPipelineDebugView: View {
         output.append(
             """
             ========================================
-            DOCUMENT PIPELINE DEBUG
+            Document Pipeline Debug
             ========================================
 
+            Document ID: \(document?.id ?? "[Unknown]")
+            Title: \(document?.title ?? "[Unknown]")
             Page: \(page.number)
             """
         )
 
-        // PDFKit
-
         output.append(
             """
             ========================================
-            PDFKIT RAW TEXT
+            PDFKit Raw Text
             ========================================
 
-            \(page.rawText.isEmpty ? "[EMPTY]" : page.rawText)
+            \(page.rawText.isEmpty ? "[Empty]" : page.rawText)
             """
         )
 
-        // Vision
-
         output.append(
             """
             ========================================
-            VISION BLOCKS
+            Vision Blocks
             ========================================
             """
         )
 
         if page.blocks.isEmpty {
-            output.append(
-                "[NO VISION BLOCKS]"
-            )
+            output.append("[No Vision blocks]")
         } else {
-            for (
-                index,
-                block
-            ) in page.blocks.enumerated() {
+            for (index, block) in page.blocks.enumerated() {
                 var lines: [String] = []
-
-                lines.append(
-                    "[\(index + 1)] \(blockType(block.content))"
-                )
+                lines.append("[\(index + 1)] \(blockType(block.content))")
 
                 if let bounds = block.bounds {
-                    lines.append(
-                        "Bounds: \(boundsDescription(bounds))"
-                    )
+                    lines.append("Bounds: \(boundsDescription(bounds))")
                 }
 
                 lines.append(
@@ -594,58 +839,37 @@ struct DocumentPipelineDebugView: View {
                     """
                 )
 
-                output.append(
-                    lines.joined(separator: "\n")
-                )
+                output.append(lines.joined(separator: "\n"))
             }
         }
-
-        // Resolved hierarchy
 
         output.append(
             """
             ========================================
-            RESOLVED HIERARCHY
+            Resolved Hierarchy
             ========================================
             """
         )
 
-        let pageResolvedBlocks =
-            resolvedBlocks(for: page)
+        let pageResolvedBlocks = resolvedBlocks(for: page)
 
         if pageResolvedBlocks.isEmpty {
-            output.append(
-                "[NO RESOLVED BLOCKS]"
-            )
+            output.append("[No resolved blocks]")
         } else {
-            for (
-                index,
-                block
-            ) in pageResolvedBlocks.enumerated() {
+            for (index, block) in pageResolvedBlocks.enumerated() {
                 var lines: [String] = []
-
-                lines.append(
-                    "[\(index + 1)] \(resolvedKind(block.kind))"
-                )
+                lines.append("[\(index + 1)] \(resolvedKind(block.kind))")
 
                 if block.sectionPath.isEmpty {
-                    lines.append(
-                        "Path: [ROOT]"
-                    )
+                    lines.append("Path: [Root]")
                 } else {
-                    lines.append(
-                        "Path: \(block.sectionPath.joined(separator: " > "))"
-                    )
+                    lines.append("Path: \(block.sectionPath.joined(separator: " > "))")
                 }
 
-                lines.append(
-                    "Source Type: \(blockType(block.content))"
-                )
+                lines.append("Source Type: \(blockType(block.content))")
 
                 if let bounds = block.bounds {
-                    lines.append(
-                        "Bounds: \(boundsDescription(bounds))"
-                    )
+                    lines.append("Bounds: \(boundsDescription(bounds))")
                 }
 
                 lines.append(
@@ -655,59 +879,51 @@ struct DocumentPipelineDebugView: View {
                     """
                 )
 
-                output.append(
-                    lines.joined(separator: "\n")
-                )
+                output.append(lines.joined(separator: "\n"))
             }
         }
-
-        // Chunks
 
         output.append(
             """
             ========================================
-            CHUNKS STARTING ON PAGE
+            Chunks Containing Page
             ========================================
             """
         )
 
         let pageChunks = chunks.filter {
-            $0.pageNumber == page.number
+            $0.sourcePageNumbers.contains(page.number)
         }
 
         if pageChunks.isEmpty {
-            output.append(
-                "[NO CHUNKS]"
-            )
+            output.append("[No chunks]")
         } else {
-            for (
-                index,
-                chunk
-            ) in pageChunks.enumerated() {
+            for (index, chunk) in pageChunks.enumerated() {
                 var lines: [String] = []
-
-                lines.append(
-                    "[\(index + 1)] \(chunkKind(chunk.kind))"
-                )
-
-                lines.append(
-                    "ID: \(chunk.id)"
-                )
+                lines.append("[\(index + 1)] \(chunkKind(chunk.kind))")
+                lines.append("ID: \(chunk.id)")
 
                 if let parentID = chunk.parentID {
-                    lines.append(
-                        "Parent: \(parentID)"
-                    )
+                    lines.append("Parent: \(parentID)")
+                }
+
+                let pagesText = chunk.sourcePageNumbers
+                    .map(String.init)
+                    .joined(separator: ", ")
+                lines.append("Pages: \(pagesText)")
+
+                if let tableID = chunk.tableID {
+                    lines.append("Table: \(tableID)")
+                }
+
+                if let rowIndex = chunk.tableRowIndex {
+                    lines.append("Table Row: \(rowIndex + 1)")
                 }
 
                 if chunk.sectionPath.isEmpty {
-                    lines.append(
-                        "Path: [ROOT]"
-                    )
+                    lines.append("Path: [Root]")
                 } else {
-                    lines.append(
-                        "Path: \(chunk.sectionPath.joined(separator: " > "))"
-                    )
+                    lines.append("Path: \(chunk.sectionPath.joined(separator: " > "))")
                 }
 
                 lines.append(
@@ -717,32 +933,42 @@ struct DocumentPipelineDebugView: View {
                     """
                 )
 
-                output.append(
-                    lines.joined(separator: "\n")
-                )
+                output.append(lines.joined(separator: "\n"))
             }
         }
 
-        return output.joined(
-            separator: "\n\n"
-        )
+        return output.joined(separator: "\n\n")
     }
 
     // MARK: - Helpers
 
-    private func sectionHeader(
-        icon: String,
+    private func paneHeader(
+        title: String,
+        trailing: String
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            Spacer()
+
+            Text(trailing)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+    }
+
+    private func stageHeader(
         title: String,
         detail: String
     ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: icon)
-                .font(.headline)
-                .foregroundStyle(.secondary)
-
+        HStack(alignment: .firstTextBaseline) {
             Text(title)
-                .font(.title3)
-                .fontWeight(.semibold)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
 
             Spacer()
 
@@ -752,68 +978,28 @@ struct DocumentPipelineDebugView: View {
         }
     }
 
-    private func badge(
-        _ text: String
-    ) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(.quaternary, in: Capsule())
-    }
-
-    private func debugCard<Content: View>(
-        indent: CGFloat = 0,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(
-            alignment: .leading,
-            spacing: 8
-        ) {
-            content()
-        }
-        .padding(12)
-        .frame(
-            maxWidth: .infinity,
-            alignment: .leading
-        )
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(.quaternary)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(
-                    Color(.separatorColor),
-                    lineWidth: 0.5
-                )
-        )
-        .padding(.leading, indent)
-    }
-
     private func blockType(
         _ content: DocumentBlockContent
     ) -> String {
         switch content {
         case .title:
-            return "TITLE"
+            return "Title"
 
         case .paragraph:
-            return "PARAGRAPH"
+            return "Paragraph"
 
         case .listItem(let marker, _):
             if let marker {
-                return "LIST \(marker)"
+                return "List item (\(marker))"
             }
 
-            return "LIST"
+            return "List item"
 
         case .table:
-            return "TABLE"
+            return "Table"
 
         case .text:
-            return "TEXT"
+            return "Text"
         }
     }
 
@@ -822,19 +1008,19 @@ struct DocumentPipelineDebugView: View {
     ) -> String {
         switch kind {
         case .heading(let level):
-            return "HEADING L\(level)"
+            return "Heading level \(level)"
 
         case .paragraph:
-            return "PARAGRAPH"
+            return "Paragraph"
 
         case .listItem:
-            return "LIST ITEM"
+            return "List item"
 
         case .table:
-            return "TABLE"
+            return "Table"
 
         case .text:
-            return "TEXT"
+            return "Text"
         }
     }
 
@@ -843,10 +1029,10 @@ struct DocumentPipelineDebugView: View {
     ) -> String {
         switch kind {
         case .parent:
-            return "PARENT"
+            return "Parent"
 
         case .child:
-            return "CHILD"
+            return "Child"
         }
     }
 
@@ -861,18 +1047,6 @@ struct DocumentPipelineDebugView: View {
         ) * 12
     }
 
-    private func chunkIndent(
-        _ kind: DocumentChunkKind
-    ) -> CGFloat {
-        switch kind {
-        case .parent:
-            return 0
-
-        case .child:
-            return 16
-        }
-    }
-
     private func boundsDescription(
         _ bounds: DocumentBounds
     ) -> String {
@@ -883,6 +1057,22 @@ struct DocumentPipelineDebugView: View {
             bounds.maxX,
             bounds.maxY
         )
+    }
+
+    private func stepPage(by delta: Int) {
+        guard
+            let document,
+            let currentPageIndex
+        else {
+            return
+        }
+
+        let targetIndex = currentPageIndex + delta
+        guard document.pages.indices.contains(targetIndex) else {
+            return
+        }
+
+        selectedPageNumber = document.pages[targetIndex].number
     }
 
     // MARK: - Import
@@ -932,34 +1122,28 @@ struct DocumentPipelineDebugView: View {
 
         do {
             let parser = PDFDocumentParser(
-                renderScale: renderScale
+                renderScale: parseRenderScale
             )
 
             let parsed = try await parser.parse(
                 url: url
             )
 
-            let resolver =
-                StructureHierarchyResolver()
+            let resolver = StructureHierarchyResolver()
+            let resolved = resolver.resolve(parsed)
 
-            let resolved =
-                resolver.resolve(parsed)
+            let chunker = StructureAwareChunker(
+                maxWords: maxWords
+            )
 
-            let chunker =
-                StructureAwareChunker(
-                    maxWords: maxWords
-                )
-
-            let documentChunks =
-                chunker.chunk(parsed)
+            let documentChunks = chunker.chunk(parsed)
 
             pdfURL = url
             document = parsed
             resolvedDocument = resolved
             chunks = documentChunks
 
-            selectedPageNumber =
-                parsed.pages.first?.number
+            selectedPageNumber = parsed.pages.first?.number
 
             updateRenderedPage()
 
@@ -997,14 +1181,40 @@ struct DocumentPipelineDebugView: View {
             return
         }
 
-        do {
-            renderedImage = try renderer.render(
-                page
-            )
-        } catch {
-            renderedImage = nil
-            errorMessage = error.localizedDescription
+        renderedImage = renderPreviewImage(for: page, scale: previewRenderScale)
+    }
+
+    private func renderPreviewImage(
+        for page: PDFPage,
+        scale: CGFloat
+    ) -> CGImage? {
+        let cropBox = page.bounds(for: .cropBox)
+        guard cropBox.width > 0, cropBox.height > 0 else {
+            return nil
         }
+
+        let pixelWidth = max(Int((cropBox.width * scale).rounded(.up)), 1)
+        let pixelHeight = max(Int((cropBox.height * scale).rounded(.up)), 1)
+
+        guard let context = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: -cropBox.origin.x, y: -cropBox.origin.y)
+        page.draw(with: .cropBox, to: context)
+
+        return context.makeImage()
     }
 }
 

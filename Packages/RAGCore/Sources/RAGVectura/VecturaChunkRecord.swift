@@ -17,9 +17,12 @@ struct VecturaChunkRecord: Codable, Sendable {
     let documentID: String
     let text: String
     let pageNumber: Int
+    let sourcePageNumbers: [Int]?
     let sectionPath: [String]
     let parentID: String?
     let kind: String
+    let tableID: String?
+    let tableRowIndex: Int?
 
     init(
         vecturaID: UUID?,
@@ -33,8 +36,11 @@ struct VecturaChunkRecord: Codable, Sendable {
         documentID = chunk.documentID
         text = chunk.text
         pageNumber = chunk.pageNumber
+        sourcePageNumbers = chunk.sourcePageNumbers
         sectionPath = chunk.sectionPath
         parentID = chunk.parentID
+        tableID = chunk.tableID
+        tableRowIndex = chunk.tableRowIndex
 
         switch chunk.kind {
         case .parent:
@@ -50,9 +56,12 @@ struct VecturaChunkRecord: Codable, Sendable {
             documentID: documentID,
             text: text,
             pageNumber: pageNumber,
+            sourcePageNumbers: sourcePageNumbers ?? [pageNumber],
             sectionPath: sectionPath,
             parentID: parentID,
-            kind: kind == "parent" ? .parent : .child
+            kind: kind == "parent" ? .parent : .child,
+            tableID: tableID,
+            tableRowIndex: tableRowIndex
         )
     }
 }

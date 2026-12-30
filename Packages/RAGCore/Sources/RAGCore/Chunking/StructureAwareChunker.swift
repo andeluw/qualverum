@@ -10,10 +10,12 @@ import Foundation
 public struct StructureAwareChunker: ChunkingStrategy {
     private let resolver: StructureHierarchyResolver
     private let splitter: ChunkSplitter
+    private let tableSerializer: DocumentTableSerializer
 
     public init(maxWords: Int = 180) {
         resolver = StructureHierarchyResolver()
         splitter = ChunkSplitter(maxWords: maxWords)
+        tableSerializer = DocumentTableSerializer()
     }
 
     public func chunk(_ document: ParsedDocument) -> [DocumentChunk] {
@@ -23,15 +25,27 @@ public struct StructureAwareChunker: ChunkingStrategy {
         var currentBlocks: [ResolvedBlock] = []
         var currentPath: [String] = []
         var unitIndex = 0
+        var tableIndex = 0
 
         func flushCurrentUnit() {
             guard !currentBlocks.isEmpty else {
                 return
             }
 
-            let body = bodyText(from: currentBlocks)
+            let sourceBlocks = currentBlocks.compactMap {
+                block -> SourceTextBlock? in
+                let trimmed = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            guard !body.isEmpty else {
+                guard !trimmed.isEmpty else {
+                    return nil
+                }
+                
+                return SourceTextBlock(
+                    text: trimmed, pageNumber: block.pageNumber, sectionPath: block.sectionPath
+                )
+            }
+            
+            guard !sourceBlocks.isEmpty else {
                 currentBlocks = []
                 return
             }
@@ -40,8 +54,7 @@ public struct StructureAwareChunker: ChunkingStrategy {
 
             appendTextChunks(
                 documentID: document.id,
-                body: body,
-                pageNumber: currentBlocks[0].pageNumber,
+                sourceBlocks: sourceBlocks,
                 path: currentPath,
                 unitIndex: unitIndex,
                 to: &chunks
@@ -60,11 +73,13 @@ public struct StructureAwareChunker: ChunkingStrategy {
                 flushCurrentUnit()
 
                 unitIndex += 1
+                tableIndex += 1
 
                 appendTableChunks(
                     documentID: document.id,
                     block: block,
                     unitIndex: unitIndex,
+                    tableIndex: tableIndex,
                     to: &chunks
                 )
 
@@ -88,14 +103,21 @@ public struct StructureAwareChunker: ChunkingStrategy {
 
     private func appendTextChunks(
         documentID: String,
-        body: String,
-        pageNumber: Int,
+        sourceBlocks: [SourceTextBlock],
         path: [String],
         unitIndex: Int,
         to chunks: inout [DocumentChunk]
     ) {
         let parentID = "\(documentID)#parent-\(unitIndex)"
 
+        let parentPages = DocumentChunk.normalizedPageNumbers(sourceBlocks.map(\.pageNumber))
+        
+        let firstPage = parentPages.first ?? sourceBlocks[0].pageNumber
+        
+        let body = sourceBlocks
+            .map(\.text)
+            .joined(separator: "\n\n")
+        
         chunks.append(
             DocumentChunk(
                 id: parentID,
@@ -104,46 +126,34 @@ public struct StructureAwareChunker: ChunkingStrategy {
                     path: path,
                     body: body
                 ),
-                pageNumber: pageNumber,
+                pageNumber: firstPage,
+                sourcePageNumbers: parentPages,
                 sectionPath: path,
                 kind: .parent
             )
         )
 
-        let pieces = splitter.split(body)
+        let pieces = splitter.split(sourceBlocks)
 
         for (index, piece) in pieces.enumerated() {
+            let childPage = piece.sourcePageNumbers.first ?? firstPage
+            
             chunks.append(
                 DocumentChunk(
                     id: "\(documentID)#child-\(unitIndex)-\(index + 1)",
                     documentID: documentID,
                     text: contextualizedText(
-                        path: path,
-                        body: piece
+                        path: piece.sectionPath,
+                        body: piece.text
                     ),
-                    pageNumber: pageNumber,
-                    sectionPath: path,
+                    pageNumber: childPage,
+                    sourcePageNumbers: piece.sourcePageNumbers,
+                    sectionPath: piece.sectionPath,
                     parentID: parentID,
                     kind: .child
                 )
             )
         }
-    }
-
-    private func bodyText(
-        from blocks: [ResolvedBlock]
-    ) -> String {
-        blocks
-            .map(\.text)
-            .map {
-                $0.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                )
-            }
-            .filter {
-                !$0.isEmpty
-            }
-            .joined(separator: "\n\n")
     }
 
     // MARK: - Table Chunks
@@ -152,13 +162,22 @@ public struct StructureAwareChunker: ChunkingStrategy {
         documentID: String,
         block: ResolvedBlock,
         unitIndex: Int,
+        tableIndex: Int,
         to chunks: inout [DocumentChunk]
     ) {
         guard case .table(let table) = block.content else {
             return
         }
+        
+        let serialized = tableSerializer.serialize(table)
 
+        guard !serialized.parentText.isEmpty else {
+            return
+        }
+        
         let parentID = "\(documentID)#parent-\(unitIndex)"
+        let tableID = "\(documentID)#table-\(tableIndex)"
+        let pages = [block.pageNumber]
 
         chunks.append(
             DocumentChunk(
@@ -166,44 +185,33 @@ public struct StructureAwareChunker: ChunkingStrategy {
                 documentID: documentID,
                 text: contextualizedText(
                     path: block.sectionPath,
-                    body: table.text
+                    body: serialized.parentText
                 ),
                 pageNumber: block.pageNumber,
+                sourcePageNumbers: pages,
                 sectionPath: block.sectionPath,
-                kind: .parent
+                kind: .parent,
+                tableID: tableID,
+                tableRowIndex: nil
             )
         )
 
-        for (index, row) in table.rows.enumerated() {
-            let rowText =
-                row
-                .map(\.text)
-                .map {
-                    $0.trimmingCharacters(
-                        in: .whitespacesAndNewlines
-                    )
-                }
-                .filter {
-                    !$0.isEmpty
-                }
-                .joined(separator: "\t")
-
-            guard !rowText.isEmpty else {
-                continue
-            }
-
+        for row in serialized.rows {
             chunks.append(
                 DocumentChunk(
-                    id: "\(documentID)#child-\(unitIndex)-\(index + 1)",
+                    id: "\(documentID)#child-\(unitIndex)-\(row.rowIndex + 1)",
                     documentID: documentID,
                     text: contextualizedText(
                         path: block.sectionPath,
-                        body: rowText
+                        body: row.text
                     ),
                     pageNumber: block.pageNumber,
+                    sourcePageNumbers: pages,
                     sectionPath: block.sectionPath,
                     parentID: parentID,
-                    kind: .child
+                    kind: .child,
+                    tableID: tableID,
+                    tableRowIndex: row.rowIndex
                 )
             )
         }

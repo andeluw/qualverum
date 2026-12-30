@@ -5,11 +5,13 @@
 //  Created by Andrew Wallace on 02/09/26.
 //
 
-public struct DocumentTable: Sendable {
+public struct DocumentTable: Sendable, Equatable, Hashable {
     public let rows: [[DocumentTableCell]]
+    public let headerRowIndices: Set<Int>
 
-    public init(rows: [[DocumentTableCell]]) {
+    public init(rows: [[DocumentTableCell]], headerRowIndices: Set<Int> = []) {
         self.rows = rows
+        self.headerRowIndices = headerRowIndices
     }
 
     public var text: String {
@@ -22,7 +24,7 @@ public struct DocumentTable: Sendable {
     }
 }
 
-public struct DocumentTableCell: Sendable {
+public struct DocumentTableCell: Sendable, Equatable, Hashable {
     public let text: String
     public let rowRange: ClosedRange<Int>
     public let columnRange: ClosedRange<Int>
